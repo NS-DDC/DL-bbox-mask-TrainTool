@@ -21,11 +21,13 @@ from core.save_manager import SaveManager
 from core.image_io import read_image
 from core.project_metadata import load_classes, save_classes
 from core.class_mapping import plan_model_classes
+from core.image_deletion import delete_project_image, restore_last_deleted
 from ui.canvas_widget import CanvasWidget
 from ui.file_list_widget import FileListWidget
 from ui.label_list_widget import LabelListWidget
 from ui.toolbar_widget import ToolbarWidget, ToolMode
 from ui.auto_label_dialog import AutoLabelDialog
+from ui.import_dialog import ImportDialog
 from ui.help_dialog import HelpDialog
 from ui.help_panel import HelpPanel
 
@@ -195,6 +197,9 @@ class MainWindow(QMainWindow):
         self._action_exclude_from_training.setShortcut(QKeySequence("F"))
         self._action_exclude_from_training.triggered.connect(self._on_exclude_from_training)
         edit_menu.addAction(self._action_exclude_from_training)
+        self._action_restore_image = QAction(tr("restore_deleted_image"), self)
+        self._action_restore_image.triggered.connect(self._on_restore_deleted_image)
+        edit_menu.addAction(self._action_restore_image)
 
         view_menu = menubar.addMenu(tr("improved_view"))
         actual = QAction(tr("improved_actual_size"), self)
@@ -445,61 +450,39 @@ class MainWindow(QMainWindow):
         )
 
     def _on_import_external_labels(self):
-        """Import matching annotations only after mapping/file preflight."""
+        """Save buffered work, review a conversion, then refresh affected images."""
         if not self._project.image_dir:
             QMessageBox.warning(self, tr("warning"), tr("import_no_project"))
             return
-        ext_dir = QFileDialog.getExistingDirectory(
-            self, tr("import_select_folder"), self._config.recent_image_dir
-        )
-        if not ext_dir:
+        if not self._save_project():
             return
-        # Save edits and deletions first. A freshly opened empty image has no
-        # work to save; don't create a negative TXT that would block its import.
-        has_work = self._canvas.has_unfinished_mask() or any(
-            self._labels.get_labels(path) or self._project.has_labels(path)
-            for path in self._labels.loaded_image_paths)
-        if has_work and not self._save_project():
+        dialog = ImportDialog(self._project, self._label_list.get_classes(), self)
+        if not dialog.exec() or dialog.result_data is None:
             return
+        label_count, gt_count, classes = dialog.result_data
+        selected = self._label_list.selected_class_id()
+        self._canvas.discard_pending_mask()
+        for path in dialog.plan.labels:
+            self._labels.remove_image(path)
+        self._labels.activate_image(self._current_image_path)
+        self._restoring_project = True
         try:
-            from core.import_manager import import_annotations
-            label_count, gt_count, classes = import_annotations(
-                ext_dir, self._project, self._label_list.get_classes())
-            self._restoring_project = True
-            try:
-                self._label_list.set_classes(classes)
-            finally:
-                self._restoring_project = False
-            self._canvas.discard_pending_mask()
-            self._labels.clear()  # Invalidates undo commands from the old data.
-            for index, path in enumerate(self._project.image_list):
-                self._file_list.update_label_status(index, self._project.has_labels(path))
+            self._label_list.set_classes(classes)
+            self._label_list.select_class(selected)
             if self._current_image_path:
                 self._load_labels_from_disk(self._current_image_path)
                 self._canvas.setEnabled(True)
-                if self._canvas._mode == ToolMode.SEGMENTATION:
-                    self._auto_load_mask_for_segmentation(self._current_image_path)
-                labels = self._labels.get_labels(self._current_image_path)
-                self._canvas.display_labels(labels)
-                self._label_list.set_instances(labels)
+                self._label_list.clear_instances()
+                self._on_labels_changed(self._current_image_path)
+                self._resume_mask_edit()
+            for index, path in enumerate(self._project.image_list):
+                self._file_list.update_label_status(index, self._project.has_labels(path))
             self._status_bar.showMessage(tr("import_complete").format(labels=label_count, gt=gt_count), 5000)
         except Exception as exc:
-            # If disk I/O failed after copying some new files, invalidate old
-            # empty caches so a later auto-save cannot overwrite that import.
-            self._canvas.discard_pending_mask()
-            self._labels.clear()
-            try:
-                self._restoring_project = True
-                restored = load_classes(self._project.label_dir)
-                if restored:
-                    self._label_list.set_classes(restored)
-                if self._current_image_path:
-                    self._load_labels_from_disk(self._current_image_path)
-            except Exception:
-                self._canvas.setEnabled(False)
-            finally:
-                self._restoring_project = False
+            self._canvas.setEnabled(False)
             QMessageBox.critical(self, tr("error"), str(exc))
+        finally:
+            self._restoring_project = False
 
     def _on_undo(self):
         self._canvas.finalize_pending_mask()
@@ -543,14 +526,8 @@ class MainWindow(QMainWindow):
         dialog = AutoLabelDialog(self._model, self._project.image_list,
             self._file_list.current_index(), self, existing_paths=existing,
             class_mapping_text=mapping_text)
-        def apply(image_path, labels):
-            try:
-                self._apply_auto_labels(image_path, labels, dialog.apply_policy)
-            except Exception as exc:
-                dialog._on_error(f"{image_path}: {exc}")
-                if dialog._worker is not None:
-                    dialog._worker.abort()
-        dialog.labels_generated.connect(apply)
+        dialog.apply_result = lambda path, labels: self._apply_auto_labels(
+            path, labels, dialog.apply_policy, allow_empty_replace=dialog.allow_empty_replace)
         dialog.exec()
 
     def _on_help(self):
@@ -648,6 +625,7 @@ class MainWindow(QMainWindow):
             self._restore_file_selection()
             return
         self._current_image_path = img_path
+        self._labels.activate_image(img_path)
         self._label_list.clear_instances()
 
         # Lazy-load labels from disk if not yet loaded
@@ -693,13 +671,10 @@ class MainWindow(QMainWindow):
         self._file_list.blockSignals(False)
 
     def _navigate_without_save(self, delta):
+        """Browse without discarding auto labels or clearing another image's undo."""
         index = self._file_list.current_index() + delta
         if not 0 <= index < self._project.image_count:
             return
-        self._canvas.discard_pending_mask()
-        self._labels.remove_image(self._current_image_path)
-        self._labels.undo_stack.clear()
-        self._current_image_path = ""
         self._file_list.select_image(index)
 
     @Slot()
@@ -716,18 +691,51 @@ class MainWindow(QMainWindow):
 
     @Slot()
     def _on_exclude_from_training(self):
-        """Hide an image for this session, preserving source and annotations."""
-        if not self._current_image_path or not self._save_current_labels():
+        """Delete the actual image and linked annotations with recoverable backup."""
+        if not self._current_image_path:
+            return
+        image = self._current_image_path
+        if QMessageBox.question(self, tr("exclude_title"),
+                tr("delete_image_confirm").format(name=Path(image).name),
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No) != QMessageBox.StandardButton.Yes:
+            return
+        if not self._save_current_labels():
+            return
+        try:
+            receipt = delete_project_image(self._project, image)
+        except Exception as exc:
+            QMessageBox.critical(self, tr("error"), str(exc))
             return
         current_idx = self._file_list.current_index()
-        hidden = self._current_image_path
+        self._canvas.discard_pending_mask()
+        self._labels.remove_image(image)
         self._current_image_path = ""
-        self._project.remove_image(hidden)
+        self._project.remove_image(image)
         self._canvas.clear_canvas()
+        self._label_list.clear_instances()
         self._file_list.set_image_list(self._project.image_list)
+        for index, path in enumerate(self._project.image_list):
+            self._file_list.update_label_status(index, self._project.has_labels(path) or self._labels.label_count(path) > 0)
         if self._project.image_count:
             self._file_list.select_image(min(current_idx, self._project.image_count - 1))
-        self._status_bar.showMessage(tr("improved_hidden"), 5000)
+        self._status_bar.showMessage(tr("delete_image_done").format(path=receipt), 8000)
+
+    def _on_restore_deleted_image(self):
+        if not self._project.image_dir or not self._save_current_labels():
+            return
+        try:
+            image = restore_last_deleted(self._project)
+        except Exception as exc:
+            QMessageBox.warning(self, tr("warning"), str(exc))
+            return
+        self._project.refresh()
+        self._canvas.discard_pending_mask()
+        self._current_image_path = ""
+        self._file_list.set_image_list(self._project.image_list)
+        for index, path in enumerate(self._project.image_list):
+            self._file_list.update_label_status(index, self._project.has_labels(path) or self._labels.label_count(path) > 0)
+        self._file_list.select_image(self._project.get_image_index(image))
 
     @Slot(str)
     def _on_mode_changed(self, mode: str):
@@ -930,13 +938,15 @@ class MainWindow(QMainWindow):
     def _on_auto_labels_received(self, image_path, labels):
         self._apply_auto_labels(image_path, labels, "append")
 
-    def _apply_auto_labels(self, image_path, labels, policy):
+    def _apply_auto_labels(self, image_path, labels, policy, *, allow_empty_replace=False):
         # Default skip never overwrites labels that appeared after the dialog opened.
         if policy == "skip" and (self._labels.label_count(image_path)
                                  or self._project.has_labels(image_path)
                                  or self._labels.is_dirty(image_path)):
-            return
+            return False
         self._load_labels_from_disk(image_path)
+        if policy == "replace" and not labels and self._labels.label_count(image_path) and not allow_empty_replace:
+            return False
         names = self._model.get_class_names()
         planned, mapping = plan_model_classes(self._label_list.get_classes(), names)
         for label in labels:
@@ -958,8 +968,22 @@ class MainWindow(QMainWindow):
             mapped.append(label)
         previous = self._labels.get_labels(image_path)
         self._labels.replace_labels(image_path, previous + mapped if policy == "append" else mapped)
+        if self._config.auto_save:
+            if image_path == self._current_image_path:
+                size = self._canvas.get_image_size()
+            else:
+                image = read_image(image_path)
+                if image is None:
+                    raise ValueError(tr("improved_image_failed").format(path=image_path))
+                size = (image.shape[1], image.shape[0])
+            classes = self._label_list.get_classes()
+            save_classes(self._project.label_dir, classes)
+            self._saver.save_image_labels(image_path,
+                {i: cls["name"] for i, cls in enumerate(classes)}, size,
+                copy_original=self._config.copy_original_on_save)
         if image_path == self._current_image_path and self._canvas._mode == ToolMode.SEGMENTATION:
             self._auto_load_mask_for_segmentation(image_path)
+        return True
 
     def _load_labels_from_disk(self, image_path):
         if self._labels.is_image_loaded(image_path):
@@ -1102,7 +1126,18 @@ class MainWindow(QMainWindow):
             self._status_bar.showMessage(tr("improved_model_loading"))
             event.ignore()
             return
-        if self._config.auto_save and not self._save_project():
+        self._canvas.finalize_pending_mask()
+        save = self._config.auto_save
+        if not save and any(self._labels.is_dirty(path) for path in self._labels.loaded_image_paths):
+            reply = QMessageBox.question(self, tr("warning"), tr("unsaved_close"),
+                QMessageBox.StandardButton.Save | QMessageBox.StandardButton.Discard | QMessageBox.StandardButton.Cancel,
+                QMessageBox.StandardButton.Save)
+            if reply == QMessageBox.StandardButton.Cancel:
+                self._resume_mask_edit()
+                event.ignore()
+                return
+            save = reply == QMessageBox.StandardButton.Save
+        if save and not self._save_project():
             event.ignore()
             return
         if not self._file_list.shutdown():

@@ -50,6 +50,8 @@ def windows(monkeypatch):
     # Avoid a teardown auto-save concealing an explicit-save regression.
     cfg.auto_save = False
     for window in created:
+        window._canvas.discard_pending_mask()
+        window._labels.clear()
         window.close()
         window.deleteLater()
     app.processEvents()
@@ -280,3 +282,119 @@ def test_legacy_named_annotation_cannot_override_project_id(tmp_path):
     path.write_text("defect 0 0.5 0.5 0.2 0.2\n")
     with pytest.raises(ValueError, match="conflicts with the project"):
         ExportManager.load_yolo_txt(str(path), 30, 20, {0: "scratch"})
+
+
+@pytest.mark.parametrize("auto_save", [True, False])
+def test_auto_labels_survive_keyboard_navigation_and_undo_is_image_local(windows, dataset, monkeypatch, auto_save):
+    window = windows(dataset)
+    window._config.auto_save = auto_save
+    monkeypatch.setattr(window._model, "get_class_names", lambda: {2: "defect"})
+    a, b = window._project.image_list
+    window._apply_auto_labels(a, [box()], "append")
+    window._apply_auto_labels(b, [box()], "append")
+    if auto_save:
+        assert Path(window._project.get_label_path(b)).is_file()
+    window._on_next_without_save()
+    window._on_prev_image()
+    assert window._current_image_path == a
+    assert window._labels.label_count(a) == window._labels.label_count(b) == 1
+    window._on_undo()
+    assert window._labels.label_count(a) == 0
+    assert window._labels.label_count(b) == 1
+    window._on_redo()
+    assert window._labels.label_count(a) == 1
+    window._on_skip_image()
+    window._on_undo()
+    assert window._labels.label_count(b) == 0
+    assert window._labels.label_count(a) == 1
+
+
+def test_empty_inference_preserves_existing_labels_by_default(windows, dataset, monkeypatch):
+    window = windows(dataset)
+    monkeypatch.setattr(window._model, "get_class_names", lambda: {2: "defect"})
+    image = window._current_image_path
+    window._apply_auto_labels(image, [box()], "append")
+    before = Path(window._project.get_label_path(image)).read_bytes()
+    assert window._apply_auto_labels(image, [], "replace") is False
+    assert Path(window._project.get_label_path(image)).read_bytes() == before
+    assert window._labels.label_count(image) == 1
+    assert window._apply_auto_labels(image, [], "replace", allow_empty_replace=True) is True
+    assert window._labels.label_count(image) == 0
+    window._on_undo()
+    assert window._labels.label_count(image) == 1
+
+
+def test_new_auto_labels_do_not_inherit_hidden_rows(windows, dataset, monkeypatch):
+    window = windows(dataset)
+    monkeypatch.setattr(window._model, "get_class_names", lambda: {2: "defect"})
+    image = window._current_image_path
+    window._apply_auto_labels(image, [box()], "append")
+    window._label_list._on_hide_all()
+    window._apply_auto_labels(image, [box()], "replace")
+    assert window._label_list.get_visibility() == [True]
+    assert window._canvas._label_items[0].graphics_item.isVisible()
+
+
+def test_f_deletes_image_and_labels_but_retains_other_buffered_auto_labels(windows, dataset, monkeypatch):
+    window = windows(dataset)
+    window._config.auto_save = False
+    monkeypatch.setattr(window._model, "get_class_names", lambda: {2: "defect"})
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Yes)
+    a, b = window._project.image_list
+    window._apply_auto_labels(a, [box()], "append")
+    window._apply_auto_labels(b, [box()], "append")
+    assert window._action_exclude_from_training.shortcut().toString() == "F"
+    window._action_exclude_from_training.trigger()
+    assert not Path(a).exists()
+    assert not Path(window._project.get_label_path(a)).exists()
+    assert window._current_image_path == b
+    assert window._labels.label_count(b) == 1
+    window._on_undo()
+    assert window._labels.label_count(b) == 0
+    window._on_redo()
+    window._on_restore_deleted_image()
+    assert Path(a).exists()
+    assert window._current_image_path == a
+    assert window._labels.label_count(a) == window._labels.label_count(b) == 1
+
+
+def test_cancel_f_keeps_source_and_work(windows, dataset, monkeypatch):
+    window = windows(dataset)
+    image = window._current_image_path
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.No)
+    window._on_exclude_from_training()
+    assert Path(image).exists()
+    assert window._current_image_path == image
+    assert not (dataset / ".visionace-trash").exists()
+
+
+def test_cancel_import_does_not_clear_other_image_undo(windows, dataset, monkeypatch):
+    import ui.main_window as module
+    window = windows(dataset)
+    a, b = window._project.image_list
+    window._labels.add_label(b, box())
+    class CancelledImport:
+        def __init__(self, *args):
+            pass
+        def exec(self):
+            return False
+    monkeypatch.setattr(module, "ImportDialog", CancelledImport)
+    window._on_import_external_labels()
+    assert window._labels.label_count(b) == 1
+    window._file_list.select_image(1)
+    window._on_undo()
+    assert window._labels.label_count(b) == 0
+
+
+def test_manual_save_mode_close_cancel_preserves_edits(windows, dataset, monkeypatch):
+    from PySide6.QtGui import QCloseEvent
+    window = windows(dataset)
+    window._config.auto_save = False
+    image = window._current_image_path
+    window._labels.add_label(image, box())
+    monkeypatch.setattr(QMessageBox, "question", lambda *args: QMessageBox.StandardButton.Cancel)
+    event = QCloseEvent()
+    window.closeEvent(event)
+    assert not event.isAccepted()
+    assert window._labels.label_count(image) == 1
+    assert window._labels.is_dirty(image)

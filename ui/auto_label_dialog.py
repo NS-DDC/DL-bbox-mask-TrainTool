@@ -6,7 +6,7 @@ from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtWidgets import (
     QDialog, QVBoxLayout, QHBoxLayout, QFormLayout, QLabel,
     QDoubleSpinBox, QSpinBox, QPushButton, QProgressBar,
-    QMessageBox, QComboBox, QPlainTextEdit,
+    QMessageBox, QComboBox, QPlainTextEdit, QCheckBox,
 )
 from i18n import tr
 from core.auto_labeler import AutoLabelWorker
@@ -33,6 +33,8 @@ class AutoLabelDialog(QDialog):
         self._success = self._empty = self._errors = self._skipped = 0
         self._start_time = 0.0
         self._active_policy = "skip"
+        self.apply_result = None
+        self.allow_empty_replace = False
         self._class_mapping_text = class_mapping_text
         self._setup_ui()
 
@@ -80,6 +82,8 @@ class AutoLabelDialog(QDialog):
                              ("improved_policy_replace", "replace")]:
             self._policy_combo.addItem(tr(title), value)
         form.addRow(tr("improved_existing"), self._policy_combo)
+        self._allow_empty = QCheckBox(tr("auto_allow_empty_replace"))
+        form.addRow(self._allow_empty)
         layout.addLayout(form)
         if self._class_mapping_text:
             layout.addWidget(QLabel(tr("improved_class_mapping")))
@@ -116,7 +120,7 @@ class AutoLabelDialog(QDialog):
         self._start_btn.setEnabled(not running)
         for widget in (self._confidence_spin, self._infer_size_spin,
                        self._device_combo, self._output_combo,
-                       self._scope_combo, self._policy_combo):
+                       self._scope_combo, self._policy_combo, self._allow_empty):
             widget.setEnabled(not running)
 
     def _on_start(self):
@@ -129,6 +133,7 @@ class AutoLabelDialog(QDialog):
         else:
             paths = self._image_paths[:]
         self._active_policy = self._policy_combo.currentData()
+        self.allow_empty_replace = self._allow_empty.isChecked()
         self._skipped = 0
         if self._active_policy == "skip":
             filtered = [p for p in paths if p not in self._existing_paths]
@@ -174,10 +179,21 @@ class AutoLabelDialog(QDialog):
 
     @Slot(str, list)
     def _on_image_done(self, image_path, labels):
+        try:
+            if self.apply_result is not None:
+                if not self.apply_result(image_path, labels):
+                    self._skipped += 1
+                    return
+            else:
+                self.labels_generated.emit(image_path, labels)
+        except Exception as exc:
+            self._on_error(f"{image_path}: {exc}")
+            if self._worker is not None:
+                self._worker.abort()
+            return
         self._success += 1
         if not labels:
             self._empty += 1
-        self.labels_generated.emit(image_path, labels)
         self._existing_paths.add(image_path)
 
     @Slot(str)

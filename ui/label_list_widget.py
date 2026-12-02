@@ -252,12 +252,11 @@ class LabelListWidget(QWidget):
         editing a bbox handle) so that the user's show/hide choices survive
         label-update refreshes.
         """
+        previous = {label.uid: visible for label, visible in zip(self._current_labels, self._visibility)}
         self._current_labels = labels
-        new_count = len(labels)
-        if len(self._visibility) != new_count:
-            # Count changed (add / delete / new image) → reset to all-visible
-            self._visibility = [True] * new_count
-        # else: same count → keep existing visibility
+        # Geometry edits keep their identity; newly inferred/imported labels
+        # must not inherit an unrelated hidden row just because counts match.
+        self._visibility = [previous.get(label.uid, True) for label in labels]
         self._refresh_instance_list()
 
     def get_visibility(self) -> list[bool]:

@@ -88,3 +88,15 @@ def test_remove_and_undo_mask_does_not_compare_numpy_arrays(app):
     manager.clear()
     assert not manager.is_image_loaded("image")
     assert manager.undo_stack.count() == 0
+
+
+def test_undo_add_after_snapshot_restore_uses_stable_identity(app):
+    manager = LabelManager()
+    original = LabelItem(0, "scratch", "bbox", [(1, 1), (4, 1), (4, 4), (1, 4)])
+    manager.set_labels("image", [])
+    manager.add_label("image", original)
+    manager.replace_labels("image", [])
+    manager.undo_stack.undo()
+    assert manager.get_labels("image")[0] is not original
+    manager.undo_stack.undo()
+    assert manager.get_labels("image") == []

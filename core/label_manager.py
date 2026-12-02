@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 from typing import Optional
+from uuid import uuid4
 import numpy as np
 
 from PySide6.QtCore import QObject, Signal
@@ -35,6 +36,7 @@ class LabelItem:
     points: list[tuple[float, float]] = field(default_factory=list)
     color: str = "#00FF00"
     mask_data: Optional[np.ndarray] = None
+    uid: str = field(default_factory=lambda: uuid4().hex)
 
     def copy(self) -> LabelItem:
         """Return a deep copy of this label item."""
@@ -46,6 +48,7 @@ class LabelItem:
             points=list(self.points),
             color=self.color,
             mask_data=mask_copy,
+            uid=self.uid,
         )
 
 
@@ -76,8 +79,9 @@ class AddLabelCommand(QUndoCommand):
 
     def undo(self) -> None:
         labels = self._manager._labels.get(self._image_path, [])
-        if self._label in labels:
-            labels.remove(self._label)
+        match = next((label for label in labels if label.uid == self._label.uid), None)
+        if match is not None:
+            labels.remove(match)
         self._manager.labels_changed.emit(self._image_path)
 
 
@@ -223,13 +227,26 @@ class LabelManager(QObject):
         self._clean_signatures: dict[str, tuple] = {}
         self._forced_dirty: set[str] = set()
         self._undo_stack = QUndoStack(self)
+        self._undo_stacks: dict[str, QUndoStack] = {}
+        self._active_image = ""
 
     # -- Public properties ---------------------------------------------------
 
     @property
     def undo_stack(self) -> QUndoStack:
         """Expose the undo stack for external binding (e.g. undo/redo actions)."""
-        return self._undo_stack
+        return self._stack_for_image(self._active_image) if self._active_image else self._undo_stack
+
+    def activate_image(self, image_path: str) -> None:
+        """Undo/redo always belongs to the image the user is viewing."""
+        self._active_image = image_path
+
+    def _stack_for_image(self, image_path: str) -> QUndoStack:
+        if not self._active_image:
+            self._active_image = image_path
+        if image_path not in self._undo_stacks:
+            self._undo_stacks[image_path] = QUndoStack(self)
+        return self._undo_stacks[image_path]
 
     # -- Query methods -------------------------------------------------------
 
@@ -265,12 +282,17 @@ class LabelManager(QObject):
 
     def clear(self) -> None:
         self._undo_stack.clear()
+        for stack in self._undo_stacks.values():
+            stack.clear()
+            stack.deleteLater()
+        self._undo_stacks.clear()
+        self._active_image = ""
         self._labels.clear()
         self._clean_signatures.clear()
         self._forced_dirty.clear()
 
     def replace_labels(self, image_path: str, labels: list[LabelItem], *, text="Apply auto labels") -> None:
-        self._undo_stack.push(ReplaceLabelsCommand(self, image_path, labels, text))
+        self._stack_for_image(image_path).push(ReplaceLabelsCommand(self, image_path, labels, text))
 
     def get_labels_ref(self, image_path: str) -> list[LabelItem]:
         """Return a direct reference to the internal label list (use with care)."""
@@ -285,24 +307,24 @@ class LabelManager(QObject):
     def add_label(self, image_path: str, label: LabelItem) -> None:
         """Add a label to the given image (undoable)."""
         cmd = AddLabelCommand(self, image_path, label)
-        self._undo_stack.push(cmd)
+        self._stack_for_image(image_path).push(cmd)
 
     def remove_label(self, image_path: str, label_index: int) -> None:
         """Remove a label by index from the given image (undoable)."""
         cmd = RemoveLabelCommand(self, image_path, label_index)
-        self._undo_stack.push(cmd)
+        self._stack_for_image(image_path).push(cmd)
 
     def update_label(
         self, image_path: str, label_index: int, new_label: LabelItem
     ) -> None:
         """Replace a label at the given index (undoable)."""
         cmd = UpdateLabelCommand(self, image_path, label_index, new_label)
-        self._undo_stack.push(cmd)
+        self._stack_for_image(image_path).push(cmd)
 
     def clear_labels(self, image_path: str) -> None:
         """Remove all labels for the given image (undoable)."""
         cmd = ClearLabelsCommand(self, image_path)
-        self._undo_stack.push(cmd)
+        self._stack_for_image(image_path).push(cmd)
 
     # -- Bulk operations (non-undoable, for loading from disk) ---------------
 
@@ -322,6 +344,12 @@ class LabelManager(QObject):
 
     def remove_image(self, image_path: str) -> None:
         """Remove all label data for an image path entirely."""
+        stack = self._undo_stacks.pop(image_path, None)
+        if stack is not None:
+            stack.clear()
+            stack.deleteLater()
+        if self._active_image == image_path:
+            self._active_image = ""
         self._labels.pop(image_path, None)
         self._clean_signatures.pop(image_path, None)
         self._forced_dirty.discard(image_path)
