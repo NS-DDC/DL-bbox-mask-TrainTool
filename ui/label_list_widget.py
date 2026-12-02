@@ -248,9 +248,8 @@ class LabelListWidget(QWidget):
     def set_instances(self, labels: list):
         """Set label instances for current image. Each item has class_name, label_type.
 
-        Visibility is preserved when the label count is unchanged (e.g. after
-        editing a bbox handle) so that the user's show/hide choices survive
-        label-update refreshes.
+        Visibility follows each annotation's stable identity through edits.
+        Newly inferred or imported labels start visible.
         """
         previous = {label.uid: visible for label, visible in zip(self._current_labels, self._visibility)}
         self._current_labels = labels
