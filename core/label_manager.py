@@ -6,6 +6,7 @@ from dataclasses import dataclass, field
 import hashlib
 from typing import Optional
 from uuid import uuid4
+import weakref
 import numpy as np
 
 from PySide6.QtCore import QObject, Signal
@@ -68,7 +69,7 @@ class AddLabelCommand(QUndoCommand):
     ) -> None:
         super().__init__(parent)
         self.setText(f"Add {label.label_type} label '{label.class_name}'")
-        self._manager = manager
+        self._manager = weakref.proxy(manager)
         self._image_path = image_path
         self._label = label
 
@@ -96,7 +97,7 @@ class RemoveLabelCommand(QUndoCommand):
         parent: Optional[QUndoCommand] = None,
     ) -> None:
         super().__init__(parent)
-        self._manager = manager
+        self._manager = weakref.proxy(manager)
         self._image_path = image_path
         self._label_index = label_index
         self._label: Optional[LabelItem] = None
@@ -128,7 +129,7 @@ class UpdateLabelCommand(QUndoCommand):
     ) -> None:
         super().__init__(parent)
         self.setText(f"Update label at index {label_index}")
-        self._manager = manager
+        self._manager = weakref.proxy(manager)
         self._image_path = image_path
         self._label_index = label_index
         self._new_label = new_label
@@ -160,7 +161,7 @@ class ClearLabelsCommand(QUndoCommand):
     ) -> None:
         super().__init__(parent)
         self.setText(f"Clear labels for image")
-        self._manager = manager
+        self._manager = weakref.proxy(manager)
         self._image_path = image_path
         self._old_labels: list[LabelItem] = []
 
@@ -186,7 +187,7 @@ class ReplaceLabelsCommand(QUndoCommand):
 
     def __init__(self, manager, image_path, labels, text="Apply auto labels"):
         super().__init__(text)
-        self._manager = manager
+        self._manager = weakref.proxy(manager)
         self._path = image_path
         self._old = [label.copy() for label in manager.get_labels(image_path)]
         self._new = [label.copy() for label in labels]
@@ -226,6 +227,9 @@ class LabelManager(QObject):
         # TXT files, while deleting the final real label still counts as edit.
         self._clean_signatures: dict[str, tuple] = {}
         self._forced_dirty: set[str] = set()
+        # Qt owns the stacks and each stack owns its commands. Commands keep
+        # only a weak manager reference: a Python cycle through Qt-owned
+        # commands can otherwise finalize objects in an unsafe order on GC.
         self._undo_stack = QUndoStack(self)
         self._undo_stacks: dict[str, QUndoStack] = {}
         self._active_image = ""

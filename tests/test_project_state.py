@@ -100,3 +100,33 @@ def test_undo_add_after_snapshot_restore_uses_stable_identity(app):
     assert manager.get_labels("image")[0] is not original
     manager.undo_stack.undo()
     assert manager.get_labels("image") == []
+
+
+def test_per_image_undo_ownership_and_repeated_disposal(app):
+    import gc
+    import weakref
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    for _ in range(30):
+        manager = LabelManager()
+        reference = weakref.ref(manager)
+        for image in ("first", "second"):
+            manager.set_labels(image, [])
+            manager.add_label(image, LabelItem(0, "scratch", "bbox", [(0, 0), (4, 0), (4, 4), (0, 4)]))
+            manager.replace_labels(image, [])
+        manager.activate_image("first")
+        manager.undo_stack.undo()
+        assert len(manager.get_labels("first")) == 1
+        assert manager.get_labels("second") == []
+        manager.remove_image("first")
+        manager.activate_image("second")
+        manager.undo_stack.undo()
+        assert len(manager.get_labels("second")) == 1
+        # Both implicit destruction with commands and explicit project reset
+        # must release Qt-owned stacks without a Python reference cycle.
+        if _ % 2:
+            manager.clear()
+        del manager
+        gc.collect()
+        QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+        assert reference() is None

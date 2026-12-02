@@ -53,14 +53,20 @@ def _annotation_paths(project, image):
     return result
 
 
-def _merge(previous, incoming):
+def _merge(previous, incoming, width, height):
+    def signature(label):
+        if label.label_type == "bbox":
+            return "bbox", ExportManager._bbox_to_yolo_line(label, width, height)
+        if label.label_type == "polygon":
+            return "polygon", ExportManager._polygon_to_yolo_line(label, width, height)
+        return LabelManager._annotation_signature([label])
     result = list(previous)
-    signatures = {LabelManager._annotation_signature([label]) for label in result}
+    signatures = {signature(label) for label in result}
     for label in incoming:
-        signature = LabelManager._annotation_signature([label])
-        if signature not in signatures:
+        key = signature(label)
+        if key not in signatures:
             result.append(label)
-            signatures.add(signature)
+            signatures.add(key)
     return result
 
 
@@ -92,7 +98,7 @@ def prepare_import(source, project, current_classes, *, policy="skip", format="a
                 raise FileExistsError(f"Existing annotation differs: {image}")
             plan.skipped += 1
             continue
-        labels = _merge(previous, incoming) if policy == "append" else incoming
+        labels = _merge(previous, incoming, width, height) if policy == "append" else incoming
         plan.labels[image] = labels
         vectors = [label for label in labels if label.label_type != "mask"]
         lines = [(ExportManager._bbox_to_yolo_line(label, width, height)

@@ -37,6 +37,7 @@ def test_delete_removes_actual_image_and_linked_files_and_restores_exact_bytes(d
     assert all(not path.exists() for path in files)
     assert (project.image_dir / "b.png").exists()
     assert (receipt / "manifest.json").exists()
+    assert not any(path.suffix.lower() in {".png", ".jpg", ".tif"} for path in receipt.iterdir())
     assert restore_last_deleted(project) == str(Path(image).resolve())
     assert {path: path.read_bytes() for path in files} == originals
 

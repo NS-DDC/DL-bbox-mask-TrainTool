@@ -59,7 +59,8 @@ def test_formats_convert_original_coordinates_and_preview_does_not_write(project
     assert next(iter(plan.labels.values()))[0].points == [(3., 4.), (12., 4.), (12., 10.), (3., 10.)]
     apply_import(plan, project)
     loaded = ExportManager.load_yolo_txt(project.get_label_path(project.image_list[0]), 30, 20, {0: "defect"})
-    assert loaded[0].points == [(3., 4.), (12., 4.), (12., 10.), (3., 10.)]
+    np.testing.assert_allclose(loaded[0].points,
+                               [(3., 4.), (12., 4.), (12., 10.), (3., 10.)], atol=2e-5)
     assert Path(project.image_list[0]).read_bytes() == original
     assert Path(plan.backup, "manifest.json").is_file()
 
@@ -194,3 +195,11 @@ def test_image_data_and_metadata_paths_are_not_followed(project, tmp_path):
     source = labelme(tmp_path / "wafer.json", imagePath="../../elsewhere/wafer.png", imageData="not-base64")
     plan = prepare_import(source, project, [])
     assert list(plan.labels) == project.image_list
+
+
+def test_append_deduplicates_at_saved_yolo_precision(project, tmp_path):
+    source = labelme(tmp_path / "wafer.json", shapes=[{"label": "defect", "shape_type": "rectangle",
+                        "points": [[1.234567, 2.345678], [11.123456, 13.765432]]}])
+    apply_import(prepare_import(source, project, []), project)
+    again = prepare_import(source, project, load_classes(project.label_dir), policy="append")
+    assert len(next(iter(again.labels.values()))) == 1

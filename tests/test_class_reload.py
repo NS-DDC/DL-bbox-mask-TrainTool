@@ -398,3 +398,56 @@ def test_manual_save_mode_close_cancel_preserves_edits(windows, dataset, monkeyp
     assert not event.isAccepted()
     assert window._labels.label_count(image) == 1
     assert window._labels.is_dirty(image)
+
+
+def test_import_dialog_previews_invalidates_and_applies_through_qt_controls(windows, dataset):
+    from PySide6.QtTest import QTest
+    from ui.import_dialog import ImportDialog
+    from i18n import get_language, set_language
+    import main
+    window = windows(dataset)
+    source = dataset / "external.json"
+    source.write_text(json.dumps({"imagePath": "a.png", "imageWidth": 30, "imageHeight": 20,
+        "shapes": [{"label": "defect", "shape_type": "rectangle", "points": [[2, 3], [9, 8]]}]}), encoding="utf-8")
+    app = QApplication.instance()
+    language, font = get_language(), app.font()
+    set_language("ko")
+    main.configure_application_font(app)
+    dialog = ImportDialog(window._project, window._label_list.get_classes(), window)
+    try:
+        dialog.path.setText(str(source))
+        dialog.show()
+        app.processEvents()
+        QTest.mouseClick(dialog.preview_button, Qt.MouseButton.LeftButton)
+        assert dialog.apply_button.isEnabled()
+        target = Path(window._project.get_label_path(window._current_image_path))
+        assert not target.exists()
+        reports = Path("reports")
+        reports.mkdir(exist_ok=True)
+        assert dialog.grab().save(str(reports / "import-preview.png"))
+        dialog.policy.setCurrentIndex(1)
+        assert not dialog.apply_button.isEnabled()
+        QTest.mouseClick(dialog.preview_button, Qt.MouseButton.LeftButton)
+        QTest.mouseClick(dialog.apply_button, Qt.MouseButton.LeftButton)
+        assert dialog.result_data[0] == 1
+        assert target.read_text().split()[0] == "2"
+        reopened = windows(dataset)
+        assert reopened._labels.get_labels(reopened._current_image_path)[0].class_id == 2
+    finally:
+        dialog.close()
+        set_language(language)
+        app.setFont(font)
+
+
+def test_auto_label_apply_failure_is_not_reported_as_success(windows, dataset):
+    from ui.auto_label_dialog import AutoLabelDialog
+    window = windows(dataset)
+    dialog = AutoLabelDialog(window._model, window._project.image_list)
+    def fail(path, labels):
+        raise OSError("simulated save failure")
+    dialog.apply_result = fail
+    dialog._on_image_done(window._current_image_path, [box()])
+    assert dialog._success == 0
+    assert dialog._errors == 1
+    assert window._current_image_path not in dialog._existing_paths
+    dialog.close()
